@@ -102,6 +102,44 @@ func readCreds() -> Creds? {
     return Creds(token: tok, expiresAt: exp)
 }
 
+// The Claude login token only lives a few hours. Claude Code refreshes it whenever it runs, so when it
+// has expired we run one tiny Claude Code request in the background and then read the Keychain again.
+func findClaudeCLI() -> String? {
+    let home = NSHomeDirectory()
+    for p in ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+              "\(home)/.claude/local/claude", "\(home)/.npm-global/bin/claude"]
+    where FileManager.default.isExecutableFile(atPath: p) { return p }
+    // Fall back to the user's login shell PATH.
+    let sh = Process(); sh.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    sh.arguments = ["-lc", "command -v claude"]
+    let out = Pipe(); sh.standardOutput = out; sh.standardError = FileHandle.nullDevice
+    guard (try? sh.run()) != nil else { return nil }
+    let d = out.fileHandleForReading.readDataToEndOfFile(); sh.waitUntilExit()
+    let path = (String(data: d, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return !path.isEmpty && FileManager.default.isExecutableFile(atPath: path) ? path : nil
+}
+
+var lastRenewAttempt = Date.distantPast
+var renewNote = "renew: not needed yet"
+
+/// Runs `claude -p hi` once (cheapest model) so Claude Code refreshes the Keychain token. Returns true if it exited cleanly.
+func renewClaudeLogin() -> Bool {
+    guard let cli = findClaudeCLI() else { renewNote = "renew: claude command not found"; return false }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: cli)
+    p.arguments = ["-p", "hi", "--model", "haiku"]
+    p.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = (env["PATH"] ?? "") + ":/usr/local/bin:/opt/homebrew/bin:" + NSHomeDirectory() + "/.local/bin"
+    p.environment = env
+    guard (try? p.run()) != nil else { renewNote = "renew: could not start claude"; return false }
+    let deadline = Date().addingTimeInterval(60)
+    while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.2) }
+    if p.isRunning { p.terminate(); renewNote = "renew: claude timed out"; return false }
+    renewNote = "renew: claude exited with status \(p.terminationStatus)"
+    return p.terminationStatus == 0
+}
+
 func ago(_ d: Date) -> String {
     let s = Int(-d.timeIntervalSinceNow)
     return s >= 3600 ? "\(s / 3600)h ago" : "\(max(s / 60, 1))m ago"
@@ -109,7 +147,7 @@ func ago(_ d: Date) -> String {
 
 var claudeDiag = "claude: no response yet"
 var codexDiag = "codex: no response yet"
-func allDiag() -> String { codexDiag + "\n" + claudeDiag }
+func allDiag() -> String { codexDiag + "\n" + claudeDiag + "\n" + renewNote }
 
 // Describes the *shape* of a JSON response (field names and types only, never values).
 func describeShape(_ v: Any, depth: Int = 0) -> String {
@@ -128,9 +166,18 @@ func describeShape(_ v: Any, depth: Int = 0) -> String {
 }
 
 func fetchClaude() -> Load<ClaudeUsage> {
-    guard let c = readCreds() else { return .fail("Allow Keychain access, or sign in to Claude Code") }
+    guard var c = readCreds() else { return .fail("Allow Keychain access, or sign in to Claude Code") }
     if let e = c.expiresAt, e < Date() {
-        return .fail("The Claude login this app can read is stale (last signed in \(ago(e))). In Terminal run: claude  then type /login")
+        // Expired: try to renew via Claude Code (at most once per 10 minutes, and only if the setting is on).
+        let auto = UserDefaults.standard.object(forKey: "autoRenew") as? Bool ?? true
+        if auto, Date().timeIntervalSince(lastRenewAttempt) > 600 {
+            lastRenewAttempt = Date()
+            _ = renewClaudeLogin()
+            if let n = readCreds() { c = n }
+        }
+        if let e2 = c.expiresAt, e2 < Date() {
+            return .fail("Claude's login expired \(ago(e2)) and couldn't be renewed automatically. In Terminal run: claude -p hi   then press refresh.")
+        }
     }
     var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
     req.timeoutInterval = 15
@@ -184,6 +231,9 @@ final class Store: ObservableObject {
     // Which number the Dock icon shows: 0 = ChatGPT 5 hours, 1 = ChatGPT weekly, 2 = Claude monthly $
     @Published var dockMetric: Int = UserDefaults.standard.object(forKey: "dockMetric") as? Int ?? 0 {
         didSet { UserDefaults.standard.set(dockMetric, forKey: "dockMetric"); onDockChange?() }
+    }
+    @Published var autoRenew: Bool = UserDefaults.standard.object(forKey: "autoRenew") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoRenew, forKey: "autoRenew") }
     }
     @Published var showDock: Bool = UserDefaults.standard.object(forKey: "showDock") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showDock, forKey: "showDock"); onDockChange?() }
@@ -320,6 +370,8 @@ struct PopoverView: View {
                     Button((store.dockMetric == 1 ? "✓ " : "") + "Dock number: ChatGPT weekly") { store.dockMetric = 1 }
                     Button((store.dockMetric == 2 ? "✓ " : "") + "Dock number: Claude monthly") { store.dockMetric = 2 }
                     Divider()
+                    Button((store.autoRenew ? "✓ " : "") + "Auto-renew Claude login") { store.autoRenew.toggle() }
+                    Divider()
                     Button("Quit") { NSApp.terminate(nil) }
                 } label: { Image(systemName: "gearshape") }
                     .menuStyle(.borderlessButton).frame(width: 34)
@@ -376,12 +428,18 @@ struct Grain: View {
     }
 }
 
+// True only while the popover or window is actually on screen, so the waves stop animating (and stop using CPU) otherwise.
+final class Activity: ObservableObject {
+    static let shared = Activity()
+    @Published var active = false
+}
+
 struct Tile: View {
     var title: String; var remaining: Double; var footer: String
     var big: String?
     var logo: NSImage? = nil
     var accent: Color = .blue
-    @State private var phase = 0.0
+    @ObservedObject private var activity = Activity.shared
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 8) {
@@ -393,9 +451,12 @@ struct Tile: View {
             }
             ZStack {
                 RoundedRectangle(cornerRadius: 28).fill(Color.white.opacity(0.10))
-                Wave(phase: phase, level: min(max(remaining / 100, 0.05), 1))
-                    .fill(LinearGradient(colors: [accent.opacity(0.55), accent.opacity(0.85)], startPoint: .top, endPoint: .bottom))
-                    .clipShape(RoundedRectangle(cornerRadius: 28))
+                TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !activity.active)) { ctx in
+                    Wave(phase: (ctx.date.timeIntervalSinceReferenceDate / 3).truncatingRemainder(dividingBy: 1) * 2 * .pi,
+                         level: min(max(remaining / 100, 0.05), 1))
+                        .fill(LinearGradient(colors: [accent.opacity(0.55), accent.opacity(0.85)], startPoint: .top, endPoint: .bottom))
+                        .clipShape(RoundedRectangle(cornerRadius: 28))
+                }
                 // glass highlight
                 RoundedRectangle(cornerRadius: 28)
                     .fill(LinearGradient(colors: [Color.white.opacity(0.42), Color.white.opacity(0.0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.55)))
@@ -425,7 +486,6 @@ struct Tile: View {
             }
             .shadow(color: .black.opacity(0.14), radius: 16, y: 8)
         )
-        .onAppear { withAnimation(.linear(duration: 3).repeatForever(autoreverses: false)) { phase = 2 * .pi } }
     }
 }
 
@@ -455,6 +515,8 @@ struct BigView: View {
                     Text("ChatGPT 5h").tag(0); Text("ChatGPT weekly").tag(1); Text("Claude monthly").tag(2)
                 }.pickerStyle(.segmented).labelsHidden().disabled(!store.showDock)
             }
+            Toggle("Auto-renew Claude login", isOn: $store.autoRenew).toggleStyle(.switch)
+                .help("When the Claude login expires, runs one tiny `claude -p hi` in the background (uses a negligible amount of your Claude usage) so Claude Code refreshes it.")
             Button("Copy diagnostics") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(allDiag(), forType: .string)
@@ -643,6 +705,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func pollHover() {
+        let visible = popover.isShown || (window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false)
+        if Activity.shared.active != visible { Activity.shared.active = visible }
         guard let bw = item.button?.window else { return }
         let m = NSEvent.mouseLocation
         let overButton = bw.frame.contains(m)
@@ -690,6 +754,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window?.center(); window?.makeKeyAndOrderFront(nil)
     }
+}
+
+// `AIUsage --renew-test` checks the auto-renew path from the command line (prints no secrets).
+if CommandLine.arguments.contains("--renew-test") {
+    func left() -> String { readCreds()?.expiresAt.map { String(format: "%.1f h", $0.timeIntervalSinceNow / 3600) } ?? "unreadable" }
+    print("claude command: \(findClaudeCLI() ?? "not found")")
+    print("login valid for: \(left())")
+    print("renew ok: \(renewClaudeLogin()) (\(renewNote))")
+    print("login valid for: \(left())")
+    exit(0)
 }
 
 // `AIUsage --render-icon <dir>` writes a default water-level icon set (used by build.sh to make the

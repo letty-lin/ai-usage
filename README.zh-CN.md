@@ -82,18 +82,35 @@ open "build/AI Usage.app"
 - **悬停**图标 → 快速卡片
 - **点击**图标 → 水位仪表窗口
 - **刷新箭头** → 立即刷新
-- **齿轮**(窗口右下角)→ 设置:菜单栏文字、是否显示 Dock 图标、Dock 显示哪个数字、复制诊断信息
+- **齿轮**(窗口右下角)→ 设置:菜单栏文字、是否显示 Dock 图标、Dock 显示哪个数字、复制诊断信息、自动续期 Claude 登录
 
 ## 常见问题
 
-**刷新会消耗用量吗?** 不会。ChatGPT 的数字来自本地工具,只报告限额;Claude 的数字来自一个用量页面,不是聊天请求。
+**刷新会消耗用量吗?** 基本不会。ChatGPT 的数字来自本地工具,只报告限额;Claude 的数字来自一个用量页面,不是聊天请求。唯一的例外是下面的"自动续期":Claude 登录过期时,它会发一条极短的 `hi`,可以关掉。
 
 **安全吗?** Claude 登录令牌从钥匙串读取,只用于向 `api.anthropic.com` 发一次请求,不保存,也不发给别处。源码只有一个文件 [src/main.swift](src/main.swift),可以自己看。
+
+## Claude 这部分是怎么工作的
+
+app 自己没有 Claude 账号密码,它借用 **Claude Code** 已经存在你 Mac 钥匙串里的登录。
+
+1. 从钥匙串读取登录令牌(条目 **"Claude Code-credentials"**)。
+2. 用令牌向 Anthropic 的用量接口发一次请求并显示结果。这个接口没有官方文档,以后可能变化。
+3. 这个令牌只有**几个小时**有效期,而且只有 Claude Code 会去刷新它。所以你一段时间没用 Claude Code,令牌就过期了。
+4. 过期时,app 会在后台运行一次 `claude -p "hi" --model haiku`。Claude Code 在运行时顺便把令牌续期,app 再重新读取钥匙串。app 自己从不刷新或改写令牌。
+
+代价和触发条件:
+- 只在令牌过期时才运行,且最多每 10 分钟一次。每次发一条很短的消息,用最便宜的模型,消耗的用量可以忽略。
+- 需要电脑上有 `claude` 命令(装 Claude Code 就有)。找不到或失败时,app 会提示你自己在终端运行 `claude -p hi`,再点刷新。
+- 不想要这个行为:关掉 **齿轮 → Auto-renew Claude login**。之后 app 不会启动 Claude Code,登录过期时你自己运行 `claude -p hi` 即可。
+- 想在命令行检查续期这一步:`build/AI Usage.app/Contents/MacOS/AIUsage --renew-test`(不会输出任何密钥)。
+
+## 常见提示与解决
 
 | 看到的提示 | 意思 | 解决 |
 | --- | --- | --- |
 | `HTTP 429 – Rate limited` | 请求太频繁被限速 | 等几分钟,app 已自带限频 |
-| `The Claude login ... is stale` | 保存的 Claude 登录已过期 | 终端运行 `claude`,输入 `/login`,再点刷新 |
+| `Claude's login expired … couldn't be renewed automatically` | Claude 登录令牌只有几小时有效期。app 平时会自动运行一次很小的 `claude -p hi` 来续期(可在齿轮菜单关掉 *Auto-renew Claude login*)。这次续期失败了,比如没装 `claude` 或已登出 | 终端运行 `claude -p hi`(已登出则运行 `claude` 再 `/login`),再点刷新 |
 | `Allow Keychain access...` | 没找到登录或钥匙串被拒绝 | 做第 3 步,弹窗时选允许 |
 | `Codex not found` | 没装 ChatGPT 桌面版或没登录 | 安装并登录 |
 

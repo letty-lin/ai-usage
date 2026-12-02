@@ -104,6 +104,7 @@ A gauge icon appears in the menu bar. Done.
   - *Menu bar text*: icon only / compact / full
   - *Show in Dock*: on / off
   - *Dock number*: ChatGPT 5 hours / ChatGPT weekly / Claude monthly
+  - *Auto-renew Claude login*: on by default (see [How the Claude part works](#how-the-claude-part-works))
   - *Copy diagnostics*: copies the field names your ChatGPT and Claude plans return (no values, no token)
 
 The app refreshes itself every couple of minutes.
@@ -112,18 +113,33 @@ The app refreshes itself every couple of minutes.
 
 ## FAQ
 
-**Does refreshing use up my usage?** No. ChatGPT numbers come from a local tool that just reports your limits. Claude numbers come from a usage page, not a chat request. No chat is ever sent.
+**Does refreshing use up my usage?** No. ChatGPT numbers come from a local tool that just reports your limits. Claude numbers come from a usage page, not a chat request. The one exception is *Auto-renew Claude login* (below), which can send one tiny `hi` message when your Claude login has expired. You can turn it off.
 
 **Is it safe?** The Claude login token is read from your Keychain, used for one request to `api.anthropic.com`, and not saved or sent anywhere else. The source is one file, [src/main.swift](src/main.swift), so you can read it.
 
 **What do the gauges mean?** "Remaining" = 100% minus what you've used in that window. ChatGPT has a 5-hour and a weekly window. For Claude it shows a monthly dollar credit if your plan has one.
+
+## How the Claude part works
+
+The app has no Claude password of its own. It borrows the login that **Claude Code** already keeps in your Mac's Keychain.
+
+1. It reads that login token from the Keychain (item **"Claude Code-credentials"**).
+2. It uses the token for one request to Anthropic's usage endpoint, and shows the result. This is an undocumented endpoint and may change.
+3. That token only lives **a few hours**, and only Claude Code refreshes it. So if you haven't used Claude Code for a while, the token has expired.
+4. When that happens the app runs `claude -p "hi" --model haiku` once in the background. Claude Code refreshes the token as part of that, and the app reads the Keychain again. The app never refreshes or rewrites the token itself.
+
+What this costs and when it runs:
+- It only runs when the token has expired, and at most once every 10 minutes. Each run sends one very short message on the cheapest model, which uses a negligible amount of your Claude usage.
+- It needs the `claude` command (installed with Claude Code). If it can't be found or fails, the app tells you to run `claude -p hi` in Terminal yourself, then press refresh.
+- Don't want this? Turn off **Gear → Auto-renew Claude login**. The app then never starts Claude Code, and you refresh the login by running `claude -p hi` yourself when the app says it expired.
+- To check the renew step from the command line: `build/AI Usage.app/Contents/MacOS/AIUsage --renew-test` (prints no secrets).
 
 ## Troubleshooting
 
 | You see | Meaning | Fix |
 | --- | --- | --- |
 | `Claude: HTTP 429 – Rate limited` | Anthropic's usage page limits how often it can be asked | Wait a few minutes. The app already throttles itself. |
-| `The Claude login this app can read is stale` | The saved Claude login expired | In Terminal run `claude`, then `/login`, then press refresh |
+| `Claude's login expired … couldn't be renewed automatically` | The Claude login token only lasts a few hours. The app normally renews it by running one tiny `claude -p hi` (turn off in the gear menu → *Auto-renew Claude login*). It failed, e.g. `claude` isn't installed or you're signed out | In Terminal run `claude -p hi` (or `claude` then `/login` if signed out), then press refresh |
 | `Allow Keychain access, or sign in to Claude Code` | No login found, or Keychain access was denied | Do step 3 and choose **Allow** at the prompt |
 | `Codex not found` / `Check your Codex sign-in` | No ChatGPT desktop app, or not signed in | Install the ChatGPT app and sign in |
 | Claude shows nothing useful | Your plan reports different fields (see below) | Adapt it with AI, below |
